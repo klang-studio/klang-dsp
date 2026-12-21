@@ -17,6 +17,9 @@
 
 use core::f32::consts::{SQRT_2, TAU};
 
+mod rbj;
+pub use rbj::Rbj;
+
 /// Coefficients normalized to `a0 = 1`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BiquadCoefs {
@@ -113,38 +116,16 @@ impl BiquadCoefs {
 
     /// Low shelf with slope S = 1, `gain_db` below `freq`.
     pub fn low_shelf(freq: f32, gain_db: f32, sample_rate: f32) -> Self {
-        let (a, cos, two_sqrt_a_alpha) = shelf(freq, gain_db, sample_rate);
-        let (ap1, am1) = (a + 1.0, a - 1.0);
-        Self::normalized(
-            [
-                a * (ap1 - am1 * cos + two_sqrt_a_alpha),
-                2.0 * a * (am1 - ap1 * cos),
-                a * (ap1 - am1 * cos - two_sqrt_a_alpha),
-            ],
-            [
-                ap1 + am1 * cos + two_sqrt_a_alpha,
-                -2.0 * (am1 + ap1 * cos),
-                ap1 + am1 * cos - two_sqrt_a_alpha,
-            ],
-        )
+        let (gain, cos, beta) = shelf(freq, gain_db, sample_rate);
+        let (b, a) = Rbj::shelf_terms(true, gain, cos, beta);
+        Self::normalized(b, a)
     }
 
     /// High shelf with slope S = 1, `gain_db` above `freq`.
     pub fn high_shelf(freq: f32, gain_db: f32, sample_rate: f32) -> Self {
-        let (a, cos, two_sqrt_a_alpha) = shelf(freq, gain_db, sample_rate);
-        let (ap1, am1) = (a + 1.0, a - 1.0);
-        Self::normalized(
-            [
-                a * (ap1 + am1 * cos + two_sqrt_a_alpha),
-                -2.0 * a * (am1 + ap1 * cos),
-                a * (ap1 + am1 * cos - two_sqrt_a_alpha),
-            ],
-            [
-                ap1 - am1 * cos + two_sqrt_a_alpha,
-                2.0 * (am1 - ap1 * cos),
-                ap1 - am1 * cos - two_sqrt_a_alpha,
-            ],
-        )
+        let (gain, cos, beta) = shelf(freq, gain_db, sample_rate);
+        let (b, a) = Rbj::shelf_terms(false, gain, cos, beta);
+        Self::normalized(b, a)
     }
 }
 
@@ -175,6 +156,17 @@ pub struct Biquad {
 impl Biquad {
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Clear each register as it decays below the silence floor.
+    #[inline]
+    pub fn flush_denormals(&mut self) {
+        if self.s1.abs() < 1e-20 {
+            self.s1 = 0.0;
+        }
+        if self.s2.abs() < 1e-20 {
+            self.s2 = 0.0;
+        }
     }
 
     /// Processes one sample.
@@ -291,6 +283,56 @@ mod tests {
         let high = BiquadCoefs::high_shelf(2000.0, -6.0, RATE);
         near(gain_db(&high, 18_000.0), -6.0, 0.3);
         near(gain_db(&high, 50.0), 0.0, 0.1);
+    }
+
+    #[test]
+    fn rbj_shelves_with_custom_q_preserve_midpoint_and_end_gain() {
+        for q in [0.55, 0.78, 1.8] {
+            for kind in [Rbj::LowShelf(8.0), Rbj::HighShelf(8.0)] {
+                let c = kind.coefficients((TAU * 1500.0 / RATE).sin_cos(), q, f32::powf, f32::sqrt);
+                near(gain_db(&c, 1500.0), 4.0, 0.01);
+                let low = matches!(kind, Rbj::LowShelf(_));
+                near(gain_db(&c, 20.0), if low { 8.0 } else { 0.0 }, 0.02);
+                near(gain_db(&c, 22000.0), if low { 0.0 } else { 8.0 }, 0.02);
+            }
+        }
+    }
+
+    #[test]
+    fn rbj_normalizes_by_direct_division_and_retains_ringing_state() {
+        let (s, c) = (TAU * 2320.0 / RATE).sin_cos();
+        let alpha = s / (2.0 * 0.8);
+        let a = 1.0 + alpha;
+        let hp = Rbj::Hp.coefficients((s, c), 0.8, f32::powf, f32::sqrt);
+        assert_eq!(
+            hp,
+            BiquadCoefs {
+                b0: ((1.0 + c) / 2.0) / a,
+                b1: -(1.0 + c) / a,
+                b2: ((1.0 + c) / 2.0) / a,
+                a1: -2.0 * c / a,
+                a2: (1.0 - alpha) / a,
+            }
+        );
+        let mut filter = Biquad::default();
+        assert_eq!(filter.tick(1.0, &hp), hp.b0);
+        let peak = Rbj::Peak(4.0).coefficients((s, c), 1.5, f32::powf, f32::sqrt);
+        assert_eq!(filter.tick(0.0, &peak), hp.b1 - hp.a1 * hp.b0);
+        filter.reset();
+        assert_eq!(filter.tick(0.0, &peak), 0.0);
+    }
+
+    #[test]
+    fn tdf2_flushes_each_register_independently() {
+        let mut filter = Biquad {
+            s1: 1e-21,
+            s2: -0.5,
+        };
+        filter.flush_denormals();
+        assert_eq!(filter, Biquad { s1: 0.0, s2: -0.5 });
+        filter.s2 = -1e-30;
+        filter.flush_denormals();
+        assert_eq!(filter, Biquad::default());
     }
 
     #[test]

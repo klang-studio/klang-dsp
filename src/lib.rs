@@ -9,10 +9,14 @@
 pub mod biquad;
 pub mod buffer;
 pub mod crush;
+pub mod dc_block;
+pub mod interpolation;
+pub mod matrix;
 pub mod meter;
 pub mod one_pole;
 pub mod pan;
 pub mod phase;
+pub mod resample;
 pub mod rng;
 pub mod sine;
 pub mod svf;
