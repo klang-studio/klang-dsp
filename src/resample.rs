@@ -17,6 +17,10 @@ pub enum Window {
 /// a given math backend. Call during setup, outside the audio thread.
 ///
 /// Rates must be positive and finite. Use an even number of taps (at least four).
+///
+/// # Panics
+/// Panics if the rate ratio is nonpositive or nonfinite, if the cutoff lies
+/// outside (0, 1], or if scaling it for downsampling rounds it to zero.
 pub fn prepare<const TAPS: usize>(
     table: &mut [[f32; TAPS]],
     output_over_input: f32,
@@ -29,6 +33,7 @@ pub fn prepare<const TAPS: usize>(
     assert!(output_over_input.is_finite() && output_over_input > 0.);
     assert!(cutoff > 0. && cutoff <= 1.);
     let cutoff = cutoff * output_over_input.min(1.);
+    assert!(cutoff > 0., "effective cutoff must be positive");
     let phases = table.len() as f32;
     let half = (TAPS / 2) as f32;
     for (phase, row) in table.iter_mut().enumerate() {
@@ -99,6 +104,20 @@ impl<const TAPS: usize> StreamingResampler<TAPS> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "effective cutoff must be positive")]
+    fn reject_underflow_before_kernel_normalization() {
+        let mut table = [[0.; 4]; 2];
+        prepare(
+            &mut table,
+            f32::from_bits(1),
+            0.25,
+            Window::Hann,
+            f32::sin,
+            f32::cos,
+        );
+    }
 
     #[test]
     fn both_windows_preserve_dc_and_reject_nyquist_when_downsampling() {
