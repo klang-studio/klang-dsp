@@ -12,3 +12,4 @@
 pub mod lfo;
 
 pub use lfo::{CyclicLfo, Shape};
+pub mod waveguide;
